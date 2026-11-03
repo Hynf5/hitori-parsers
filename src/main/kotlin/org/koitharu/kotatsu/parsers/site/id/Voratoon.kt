@@ -2,6 +2,9 @@ package org.koitharu.kotatsu.parsers.site.id
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import okhttp3.Headers
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
@@ -18,18 +21,49 @@ import java.util.concurrent.ConcurrentHashMap
 internal class Voratoon(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.VORATOON, pageSize = 30) {
 
-	override val configKeyDomain = ConfigKey.Domain("api.voratoon.com", "v1.voratoon.com")
+	// The JSON API sits behind the site's own proxy now; api.voratoon.com and the vN hosts answer 403.
+	override val configKeyDomain = ConfigKey.Domain("voratoon.co")
+
+	// Earlier versions offered these hosts, and the app keeps a saved domain: it would stay on a dead one.
+	private val siteDomain: String
+		get() = domain.takeUnless { it == "voratoon.id" || it == "voratoon.com" || it.endsWith(".voratoon.com") }
+			?: configKeyDomain.defaultValue
+
+	private val apiUrl: String
+		get() = "https://$siteDomain/api/proxy"
+
+	// The proxy refuses any other origin, and the default Referer comes from the saved domain
+	override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
+		.set("Referer", "https://$siteDomain/")
+		.build()
+
+	override fun intercept(chain: Interceptor.Chain): Response {
+		val request = chain.request()
+		val response = chain.proceed(request)
+		if (response.code != 403 || request.url.host != siteDomain || !request.url.encodedPath.startsWith("/api/")) {
+			return response
+		}
+		response.close()
+		// The proxy only answers with the vt_proxy cookie, which the site sets on its pages.
+		chain.proceed(
+			request.newBuilder()
+				.url("https://$siteDomain/")
+				.removeHeader("Accept")
+				.build(),
+		).close()
+		return chain.proceed(request)
+	}
 
 	override suspend fun getFavicons(): Favicons {
 		return Favicons(
 			listOf(
 				Favicon(
-					url = "https://v1.voratoon.com/icon.png",
-					size = 512,
+					url = "https://$siteDomain/icon.png",
+					size = 64,
 					rel = null,
 				),
 			),
-			referer = "https://v1.voratoon.com",
+			referer = "https://$siteDomain",
 		)
 	}
 
@@ -44,7 +78,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 		isSearchSupported = true,
 		isMultipleTagsSupported = true,
 		isTagsExclusionSupported = false,
-		isSearchWithFiltersSupported = false,
+		isSearchWithFiltersSupported = true,
 		isYearSupported = false,
 	)
 
@@ -53,7 +87,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 	private suspend fun fetchAvailableTags(): Set<MangaTag> {
 		tagsCache["all"]?.let { return it }
 		return runCatching {
-			val json = webClient.httpGet("https://$domain/genres").parseJson()
+			val json = webClient.httpGet("$apiUrl/genres").parseJson()
 			val arr = json.optJSONArray("data") ?: return@runCatching emptySet<MangaTag>()
 			val tags = LinkedHashSet<MangaTag>(arr.length())
 			for (i in 0 until arr.length()) {
@@ -86,7 +120,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
 		val sort = when (order) {
 			SortOrder.UPDATED -> "latest"
-			SortOrder.POPULARITY -> "totalViews"
+			SortOrder.POPULARITY -> "popularity"
 			SortOrder.RATING -> "rating"
 			SortOrder.ALPHABETICAL -> "title"
 			else -> "latest"
@@ -97,7 +131,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 	}
 
 	private fun buildListUrl(page: Int, sort: String, filter: MangaListFilter): String = buildString {
-		append("https://").append(domain).append("/series")
+		append(apiUrl).append("/series")
 		append("?take=").append(pageSize)
 		append("&page=").append(page)
 		append("&sort=").append(sort)
@@ -107,17 +141,18 @@ internal class Voratoon(context: MangaLoaderContext) :
 		filter.query?.takeIf { it.isNotBlank() }?.let {
 			append("&title=").append(it.urlEncoded())
 		}
-		// API accepts a single genre value only
-		filter.tags.firstOrNull()?.let {
-			append("&filter=genreIds%3D%3D").append(it.key.urlEncoded())
+		// RSQL-like expression in a single param: ';' is AND, '=in=(a,b)' is OR.
+		// A repeated 'filter' param is not combined by the API.
+		val conditions = ArrayList<String>()
+		filter.tags.mapTo(conditions) { "genreIds==${it.key}" }
+		if (filter.types.isNotEmpty()) {
+			conditions += filter.types.joinToString(",", "format=in=(", ")") { it.name.lowercase() }
 		}
-		// API accepts a single format value only
-		filter.types.firstOrNull()?.let {
-			append("&filter=format%3D%3D").append(it.name.lowercase())
+		if (filter.states.isNotEmpty()) {
+			conditions += filter.states.joinToString(",", "status=in=(", ")") { it.toApiValue() }
 		}
-		// API accepts a single status value only
-		filter.states.firstOrNull()?.let {
-			append("&filter=status%3D%3D").append(it.toApiValue())
+		if (conditions.isNotEmpty()) {
+			append("&filter=").append(conditions.joinToString(";").urlEncoded())
 		}
 	}
 
@@ -131,6 +166,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 		val chapters = chaptersDeferred.await().optJSONArray("data")
 		manga.copy(
 			title = data.optString("title").ifBlank { manga.title },
+			publicUrl = "https://$siteDomain/series/$slug",
 			altTitles = setOfNotNull(data.optString("nativeTitle").ifBlank { null }),
 			coverUrl = data.optString("coverImage").ifEmpty { manga.coverUrl },
 			largeCoverUrl = data.optString("backgroundImage").ifEmpty { null },
@@ -145,7 +181,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val parts = chapter.url.trim('/').split('/')
-		if (parts.size < 4 || parts[0] != "series" || parts[2] != "chapters") {
+		if (parts.size < 4 || parts[0] != "series" || (parts[2] != "chapters" && parts[2] != "chapter")) {
 			return error("Voratoon: invalid chapter url: ${chapter.url}")
 		}
 		val slug = parts[1]
@@ -160,13 +196,13 @@ internal class Voratoon(context: MangaLoaderContext) :
 	}
 
 	private fun buildDetailsUrl(slug: String): String = buildString {
-		append("https://").append(domain).append("/series")
+		append(apiUrl).append("/series")
 		append("?take=1&page=1&includeMeta=true&takeChapter=1")
 		append("&filter=slug%3D%3D").append(slug.urlEncoded())
 	}
 
 	private fun buildChaptersUrl(slug: String): String =
-		"https://$domain/series/${slug.urlEncoded()}/chapters"
+		"$apiUrl/series/${slug.urlEncoded()}/chapters"
 
 	private suspend fun fetchChapterPages(slug: String, chapterNumber: String): List<MangaPage> {
 		val url = "${buildChaptersUrl(slug)}/${chapterNumber.urlEncoded()}"
@@ -210,7 +246,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 			title = data.optString("title").ifBlank { "Untitled" },
 			altTitles = setOfNotNull(data.optString("nativeTitle").ifBlank { null }),
 			url = "/series/$slug",
-			publicUrl = "https://v1.voratoon.com/series/$slug",
+			publicUrl = "https://$siteDomain/series/$slug",
 			rating = data.optDouble("rating", 0.0).let { if (it > 0f) it.toFloat() / 10f else RATING_UNKNOWN },
 			contentRating = ContentRating.SAFE,
 			coverUrl = data.optString("coverImage").ifEmpty { null },
@@ -244,7 +280,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 					title = "Chapter $chapterNumber",
 					number = number,
 					volume = 0,
-					url = "/series/$slug/chapters/$chapterNumber",
+					url = "/series/$slug/chapter/$chapterNumber",
 					scanlator = null,
 					uploadDate = parseChapterDate(jo.optString("createdAt")),
 					branch = null,
@@ -297,7 +333,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 		"ongoing" -> MangaState.ONGOING
 		"completed" -> MangaState.FINISHED
 		"hiatus" -> MangaState.PAUSED
-		"canceled" -> MangaState.ABANDONED
+		"cancelled", "canceled" -> MangaState.ABANDONED
 		else -> null
 	}
 
@@ -305,7 +341,7 @@ internal class Voratoon(context: MangaLoaderContext) :
 		MangaState.ONGOING -> "ongoing"
 		MangaState.FINISHED -> "completed"
 		MangaState.PAUSED -> "hiatus"
-		MangaState.ABANDONED -> "canceled"
+		MangaState.ABANDONED -> "cancelled"
 		else -> ""
 	}
 
