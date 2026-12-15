@@ -13,11 +13,16 @@ import java.util.*
 
 @MangaSourceParser("SHINIGAMI", "Shinigami", "id")
 internal class Shinigami(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.SHINIGAMI, 24) {
+	PagedMangaParser(context, MangaParserSource.SHINIGAMI, 30) {
 
-	override val configKeyDomain = ConfigKey.Domain("id.shinigami.asia")
-	private val apiSuffix = "api.shngm.io/v1"
-	private val cdnSuffix = "storage.shngm.id"
+	// [FIX] Domain lama (id.shinigami.asia) sudah pindah ke shinigami.mx (sama seperti Komikku)
+	override val configKeyDomain = ConfigKey.Domain("s1.shinigami.mx", "shinigami.mx")
+
+	// [FIX] API lama api.shngm.io sudah diganti api.shinigami.io
+	private val apiSuffix = "api.shinigami.io/v1"
+
+	// Hanya fallback. CDN yang dipakai sekarang diambil dari field "base_url" response API.
+	private val fallbackCdn = "https://storage.shngm.id"
 
 	override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
 		super.onCreateConfig(keys)
@@ -26,16 +31,22 @@ internal class Shinigami(context: MangaLoaderContext) :
 
 	override fun getRequestHeaders(): Headers = Headers.Builder()
 		.add("referer", "https://$domain/")
+		.add("origin", "https://$domain")
+		.add("accept", "application/json, text/plain, */*")
+		.add("dnt", "1")
+		.add("sec-gpc", "1")
 		.add("sec-fetch-dest", "empty")
 		.build()
 
+	// [FIX] Sort disamakan dengan Komikku: latest / new_manga / popularity / rating / title
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
+		SortOrder.UPDATED,
+		SortOrder.NEWEST,
 		SortOrder.POPULARITY,
 		SortOrder.POPULARITY_ASC,
-		SortOrder.NEWEST,
-		SortOrder.NEWEST_ASC,
 		SortOrder.RATING,
 		SortOrder.RATING_ASC,
+		SortOrder.ALPHABETICAL,
 	)
 
 	override suspend fun getFilterOptions(): MangaListFilterOptions {
@@ -54,10 +65,11 @@ internal class Shinigami(context: MangaLoaderContext) :
 		)
 	}
 
+	// [FIX] Exclude genre dihapus: API baru (lihat Komikku) hanya pakai parameter "genre"
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
 			isMultipleTagsSupported = true,
-			isTagsExclusionSupported = true,
+			isTagsExclusionSupported = false,
 			isSearchSupported = true,
 			isSearchWithFiltersSupported = true,
 		)
@@ -67,78 +79,72 @@ internal class Shinigami(context: MangaLoaderContext) :
 			append("https://")
 			append(apiSuffix)
 			append("/manga/list")
-			append("?page=")
-			append(page.toString())
-			append("&page_size=")
+
+			// [FIX] INI PENYEBAB UTAMA "tidak update":
+			// API baru pakai offset/limit. Parameter lama page & page_size diabaikan,
+			// jadi semua halaman mengembalikan data yang sama (halaman 1 terus).
+			append("?offset=")
+			append((page - 1) * pageSize)
+			append("&limit=")
 			append(pageSize)
 
 			append("&sort=")
 			append(
 				when (order) {
+					SortOrder.UPDATED -> "latest"
+					SortOrder.NEWEST -> "new_manga"
 					SortOrder.POPULARITY, SortOrder.POPULARITY_ASC -> "popularity"
-					SortOrder.NEWEST, SortOrder.NEWEST_ASC -> "latest"
 					SortOrder.RATING, SortOrder.RATING_ASC -> "rating"
+					SortOrder.ALPHABETICAL -> "title"
 					else -> "latest"
 				},
 			)
 			append("&sort_order=")
 			append(
 				when (order) {
-					SortOrder.POPULARITY_ASC, SortOrder.NEWEST_ASC, SortOrder.RATING_ASC -> "asc"
+					SortOrder.POPULARITY_ASC, SortOrder.RATING_ASC, SortOrder.ALPHABETICAL -> "asc"
 					else -> "desc"
 				},
 			)
 
 			filter.states.oneOrThrowIfMany()?.let {
-				append("&status=")
-				append(
-					when (it) {
-						MangaState.FINISHED -> "completed"
-						MangaState.ONGOING -> "ongoing"
-						MangaState.PAUSED -> "hiatus"
-						else -> ""
-					},
-				)
-			}
-
-			if (filter.types.isNotEmpty()) {
-				filter.types.forEach {
-					append("&format=")
-					append(
-						when (it) {
-							ContentType.MANGA -> "manga"
-							ContentType.MANHUA -> "manhua"
-							ContentType.MANHWA -> "manhwa"
-							else -> ""
-						},
-					)
+				val status = when (it) {
+					MangaState.FINISHED -> "completed"
+					MangaState.ONGOING -> "ongoing"
+					MangaState.PAUSED -> "hiatus"
+					else -> null
+				}
+				if (status != null) {
+					append("&status=")
+					append(status)
 				}
 			}
 
+			// [FIX] Format sekarang digabung dengan koma (format=manga,manhwa), bukan diulang
+			if (filter.types.isNotEmpty()) {
+				val formats = filter.types.mapNotNull {
+					when (it) {
+						ContentType.MANGA -> "manga"
+						ContentType.MANHUA -> "manhua"
+						ContentType.MANHWA -> "manhwa"
+						else -> null
+					}
+				}
+				if (formats.isNotEmpty()) {
+					append("&format=")
+					append(formats.joinToString(","))
+				}
+			}
+
+			// [FIX] genre_include / genre_include_mode sudah tidak ada -> "genre"
 			if (filter.tags.isNotEmpty()) {
-				append("&genre_include=")
-				filter.tags.joinTo(this, separator = ",") { it.key }
-				append("&genre_include_mode=and")
-			}
-
-			if (filter.tagsExclude.isNotEmpty()) {
-				append("&genre_exclude=")
-				filter.tagsExclude.joinTo(this, separator = ",") { it.key }
-				append("&genre_exclude_mode=and")
-			}
-
-			if (!filter.author.isNullOrEmpty()) {
-				append("&author=")
-				append(filter.author.lowercase().replace(' ', '-').urlEncoded())
+				append("&genre=")
+				append(filter.tags.joinToString(",") { it.key })
 			}
 
 			if (!filter.query.isNullOrEmpty()) {
 				append("&q=")
-				val encodedQuery = filter.query.splitByWhitespace()
-					.joinToString(separator = "+") { part ->
-						part.urlEncoded()
-					}
-				append(encodedQuery)
+				append(filter.query.urlEncoded())
 			}
 		}
 
@@ -147,35 +153,21 @@ internal class Shinigami(context: MangaLoaderContext) :
 
 		return data.mapJSON { jo ->
 			val id = jo.getString("manga_id")
+			// [FIX] Samakan dengan Komikku: cover_image_url diprioritaskan, portrait sebagai cadangan
+			val cover = jo.getStringOrNull("cover_image_url")?.takeIf { it.isNotBlank() }
+				?: jo.getStringOrNull("cover_portrait_url")?.takeIf { it.isNotBlank() }
 			Manga(
 				id = generateUid(id),
 				url = "/manga/detail/$id",
 				publicUrl = "https://$domain/series/$id",
 				title = jo.getString("title"),
-				altTitles = setOfNotNull(jo.getStringOrNull("alternative_title")),
-				coverUrl = jo.getStringOrNull("cover_image_url"),
+				altTitles = emptySet(),
+				coverUrl = cover,
 				largeCoverUrl = jo.getStringOrNull("cover_portrait_url"),
-				authors = jo.optJSONObject("taxonomy")
-					?.optJSONArray("Author")
-					?.mapJSONToSet { x ->
-						x.getString("name")
-					}.orEmpty(),
-				tags = jo.optJSONObject("taxonomy")
-					?.optJSONArray("Genre")
-					?.mapJSONToSet { x ->
-						MangaTag(
-							key = x.getString("slug"),
-							title = x.getString("name").toTitleCase(sourceLocale),
-							source = source,
-						)
-					}.orEmpty(),
-				state = when (jo.getIntOrDefault("status", 0)) {
-					1 -> MangaState.ONGOING
-					2 -> MangaState.FINISHED
-					3 -> MangaState.PAUSED
-					else -> null
-				},
-				description = jo.getStringOrNull("description"),
+				authors = emptySet(),
+				tags = emptySet(),
+				state = null,
+				description = null,
 				contentRating = null,
 				source = source,
 				rating = RATING_UNKNOWN,
@@ -187,22 +179,31 @@ internal class Shinigami(context: MangaLoaderContext) :
 		val json = webClient.httpGet("https://$apiSuffix${manga.url}").parseJson()
 		val jo = json.getJSONObject("data")
 		val id = jo.getString("manga_id")
+		val taxonomy = jo.optJSONObject("taxonomy")
+
+		val cover = jo.getStringOrNull("cover_image_url")?.takeIf { it.isNotBlank() }
+			?: jo.getStringOrNull("cover_portrait_url")?.takeIf { it.isNotBlank() }
 
 		return manga.copy(
-			tags = jo.optJSONObject("taxonomy")
-				?.optJSONArray("Genre")
-				?.mapJSONToSet { x ->
-					MangaTag(
-						key = x.getString("slug"),
-						title = x.getString("name"),
-						source = source,
-					)
-				} ?: manga.tags,
-			authors = jo.optJSONObject("taxonomy")
-				?.optJSONArray("Author")
-				?.mapJSONToSet { x ->
-					x.getString("name")
-				} ?: manga.authors,
+			title = jo.getStringOrNull("title")?.takeIf { it.isNotBlank() } ?: manga.title,
+			altTitles = jo.getStringOrNull("alternative_title")
+				?.split("|")
+				?.map { it.trim() }
+				?.filter { it.isNotEmpty() }
+				?.toSet()
+				.orEmpty(),
+			coverUrl = cover ?: manga.coverUrl,
+			largeCoverUrl = jo.getStringOrNull("cover_portrait_url") ?: manga.largeCoverUrl,
+			tags = taxonomy?.optJSONArray("Genre")?.mapJSONToSet { x ->
+				MangaTag(
+					key = x.getString("slug"),
+					title = x.getString("name").toTitleCase(sourceLocale),
+					source = source,
+				)
+			} ?: manga.tags,
+			authors = taxonomy?.optJSONArray("Author")?.mapJSONToSet { x ->
+				x.getString("name")
+			} ?: manga.authors,
 			state = when (jo.getIntOrDefault("status", 0)) {
 				1 -> MangaState.ONGOING
 				2 -> MangaState.FINISHED
@@ -210,45 +211,77 @@ internal class Shinigami(context: MangaLoaderContext) :
 				else -> null
 			},
 			description = jo.getStringOrNull("description"),
-			largeCoverUrl = jo.getStringOrNull("cover_portrait_url"),
 			chapters = getChapters(id),
 		)
 	}
 
+	// [FIX] Chapter sekarang pakai cursor pagination (meta.has_next + meta.next_cursor).
+	// Cara lama (page_size=9999) diabaikan API -> hanya chapter halaman pertama yang masuk,
+	// sehingga chapter baru tidak pernah muncul.
 	private suspend fun getChapters(mangaId: String): List<MangaChapter> {
-		val url = "https://$apiSuffix/chapter/$mangaId/list?page=1&page_size=9999&sort_by=chapter_number&sort_order=asc"
-		val json = webClient.httpGet(url).parseJson()
-		val data = json.getJSONArray("data")
+		val chapters = ArrayList<MangaChapter>()
+		val seenCursors = HashSet<String>()
+		var cursor: String? = null
 
-		return data.mapJSON { jo ->
-			val chapterId = jo.getString("chapter_id")
-			val title = jo.getStringOrNull("chapter_title")
+		// batas pengaman supaya tidak infinite loop kalau API error
+		repeat(200) {
+			val url = buildString {
+				append("https://")
+				append(apiSuffix)
+				append("/chapter/")
+				append(mangaId)
+				append("/list")
+				if (cursor != null) {
+					append("?cursor=")
+					append(cursor!!.urlEncoded())
+				}
+			}
+			val json = webClient.httpGet(url).parseJson()
+			val data = json.getJSONArray("data")
 
-			MangaChapter(
-				id = generateUid(chapterId),
-				title = title,
-				number = jo.getFloatOrDefault("chapter_number", 0f),
-				url = "chapter/detail/$chapterId",
-				scanlator = null,
-				uploadDate = jo.getString("release_date").parseDate(),
-				branch = null,
-				source = source,
-				volume = 0,
-			)
+			chapters += data.mapJSON { jo ->
+				val chapterId = jo.getString("chapter_id")
+				MangaChapter(
+					id = generateUid(chapterId),
+					title = jo.getStringOrNull("chapter_title")?.takeIf { it.isNotBlank() },
+					number = jo.getFloatOrDefault("chapter_number", 0f),
+					url = "chapter/detail/$chapterId",
+					scanlator = null,
+					uploadDate = jo.getStringOrNull("release_date")?.parseDate() ?: 0L,
+					branch = null,
+					source = source,
+					volume = 0,
+				)
+			}
+
+			val meta = json.optJSONObject("meta")
+			val next = meta?.getStringOrNull("next_cursor")?.takeIf { it.isNotBlank() }
+			val hasNext = meta?.getBooleanOrDefault("has_next", false) ?: false
+			if (!hasNext || next == null || !seenCursors.add(next)) {
+				return chapters.sortedBy { it.number }
+			}
+			cursor = next
 		}
+		return chapters.sortedBy { it.number }
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val json = webClient.httpGet("https://$apiSuffix/${chapter.url}").parseJson()
 		val data = json.getJSONObject("data")
+
+		// [FIX] INI PENYEBAB UTAMA "tidak bisa baca komik":
+		// dulu CDN di-hardcode ke storage.shngm.id. Komikku memakai "base_url" dari response API,
+		// jadi kalau CDN pindah, otomatis ikut. Kita lakukan hal yang sama.
+		val baseUrl = data.getStringOrNull("base_url")
+			?.takeIf { it.isNotBlank() }
+			?: fallbackCdn
+
 		val chapterData = data.getJSONObject("chapter")
 		val basePath = chapterData.getString("path")
-		val datas = chapterData.getJSONArray("data")
+		val files = chapterData.getJSONArray("data")
 
-		return List(datas.length()) { i ->
-			val imgExt = datas.getString(i)
-			val imageUrl = "https://$cdnSuffix$basePath$imgExt"
-
+		return List(files.length()) { i ->
+			val imageUrl = "$baseUrl$basePath${files.getString(i)}"
 			MangaPage(
 				id = generateUid(imageUrl),
 				url = imageUrl,
@@ -258,8 +291,9 @@ internal class Shinigami(context: MangaLoaderContext) :
 		}
 	}
 
+	// [FIX] Endpoint genre lama (/genre/list) diganti taxonomy/list (sama seperti Komikku)
 	private suspend fun fetchTags(): Set<MangaTag> {
-		val json = webClient.httpGet("https://$apiSuffix/genre/list").parseJson()
+		val json = webClient.httpGet("https://$apiSuffix/taxonomy/list?type=genre&limit=100&offset=0").parseJson()
 
 		return json.getJSONArray("data").mapJSONToSet { x ->
 			MangaTag(
@@ -270,15 +304,25 @@ internal class Shinigami(context: MangaLoaderContext) :
 		}
 	}
 
+	// [FIX] Format tanggal lama hanya menerima "yyyy-MM-dd'T'HH:mm:ss'Z'".
+	// Kalau ada milidetik/offset, hasilnya 0 -> urutan & tanggal chapter rusak.
 	private fun String.parseDate(): Long {
-		return try {
-			SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-				.apply {
-					timeZone = TimeZone.getTimeZone("UTC")
-				}
-				.parse(this)?.time ?: 0L
-		} catch (e: Exception) {
-			0L
+		val normalized = replace(Regex("\\.\\d+"), "")
+		val patterns = listOf(
+			"yyyy-MM-dd'T'HH:mm:ss'Z'",
+			"yyyy-MM-dd'T'HH:mm:ssXXX",
+			"yyyy-MM-dd'T'HH:mm:ss",
+		)
+		for (pattern in patterns) {
+			try {
+				val parsed = SimpleDateFormat(pattern, Locale.US)
+					.apply { timeZone = TimeZone.getTimeZone("UTC") }
+					.parse(normalized)
+				if (parsed != null) return parsed.time
+			} catch (_: Exception) {
+				// coba pola berikutnya
+			}
 		}
+		return 0L
 	}
 }
