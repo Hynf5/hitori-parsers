@@ -34,6 +34,11 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	private var visitTokenExpiresAt = 0L
 	private var visitTokenUses = 0
 
+	// The site's own login, read from the WebView's localStorage (log in once through the in-app browser)
+	private val bearerMutex = Mutex()
+	private var bearerToken: String? = null
+	private var bearerCheckedAt = 0L
+
 	// Spaces out every request to the API, whichever way it is sent. Bursts are what gets the IP blocked.
 	private val throttleMutex = Mutex()
 	private var lastRequestAt = 0L
@@ -246,7 +251,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		// The filter list is optional: a failed request here must not take the whole list screen down with it,
 		// and a failure is not cached so the next open tries again.
 		val response = runCatchingCancellable {
-			apiGet("https://$domain/api/contents/genres".toHttpUrl())
+			apiGet("https://$domain/api/contents/genres".toHttpUrl(), withLogin = false)
 		}.getOrNull() ?: return@withLock emptySet()
 		val genresArray = response.optJSONArray("data") ?: return@withLock emptySet()
 
@@ -272,33 +277,45 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	 * 3. Only if that is still 403 (Cloudflare turning the plain client away) is the request handed to a
 	 *    WebView, as a last resort.
 	 */
-	private suspend fun apiGet(url: HttpUrl): JSONObject {
+	private suspend fun apiGet(url: HttpUrl, withLogin: Boolean = true): JSONObject {
+		val bearer = if (withLogin) getBearerToken() else null
+		return try {
+			apiGetWith(url, bearer)
+		} catch (e: HttpStatusException) {
+			if (bearer == null || e.statusCode != 401) throw e
+			// The saved login has expired: carry on as a guest rather than fail every request
+			invalidateBearerToken()
+			apiGetWith(url, null)
+		}
+	}
+
+	private suspend fun apiGetWith(url: HttpUrl, bearer: String?): JSONObject {
 		checkNotBlocked(url)
 		val token = getVisitToken()
 		try {
-			return directGet(url, token)
+			return directGet(url, token, bearer)
 		} catch (e: HttpStatusException) {
 			if (e.statusCode != 403 && e.statusCode != 429) throw e
 		}
 		val fresh = getVisitToken(stale = token)
 		try {
-			return directGet(url, fresh)
+			return directGet(url, fresh, bearer)
 		} catch (e: HttpStatusException) {
 			if (e.statusCode != 403) throw e
 		}
-		return browserGet(url, fresh)
+		return browserGet(url, fresh, bearer)
 	}
 
-	private suspend fun directGet(url: HttpUrl, token: String?): JSONObject {
+	private suspend fun directGet(url: HttpUrl, token: String?, bearer: String?): JSONObject {
 		throttle()
-		return webClient.httpGet(url, createApiHeaders(token)).parseJson()
+		return webClient.httpGet(url, createApiHeaders(token, bearer)).parseJson()
 	}
 
 	/**
 	 * Runs the request from a small page of the site (robots.txt) in a WebView, to avoid loading the whole
 	 * app and its ads.
 	 */
-	private suspend fun browserGet(url: HttpUrl, token: String?): JSONObject {
+	private suspend fun browserGet(url: HttpUrl, token: String?, bearer: String?): JSONObject {
 		checkNotBlocked(url)
 		throttle()
 		val target = url.toString()
@@ -306,6 +323,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			.replace("%HOST%", JSONObject.quote(url.host))
 			.replace("%URL%", JSONObject.quote(target))
 			.replace("%TOKEN%", JSONObject.quote(token.orEmpty()))
+			.replace("%BEARER%", JSONObject.quote(bearer.orEmpty()))
 		val raw = context.evaluateJs("https://$domain/robots.txt", script, BROWSER_TIMEOUT_MS)
 			?: throw ParseException("The site did not answer in time", target)
 		// A string from a WebView arrives JSON-quoted
@@ -329,6 +347,35 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			}
 			throw ParseException("The site did not return JSON", target, e)
 		}
+	}
+
+	/**
+	* The login token the site keeps in localStorage after the user signs in (in the in-app browser).
+	* Read through a small page of the site, since the WebView shares its storage with that browser.
+	* A found token is reused for a while; when there is none, it is looked for again now and then,
+	* so logging in later takes effect without restarting the app.
+	*/
+	private suspend fun getBearerToken(): String? = bearerMutex.withLock {
+		val now = System.currentTimeMillis()
+		val ttl = if (bearerToken != null) BEARER_CACHE_MS else BEARER_RECHECK_MS
+		if (bearerCheckedAt != 0L && now - bearerCheckedAt < ttl) return@withLock bearerToken
+		if (now < blockedUntil) return@withLock bearerToken
+		val found = runCatchingCancellable {
+			val script = BEARER_SCRIPT.replace("%HOST%", JSONObject.quote(domain))
+			val raw = context.evaluateJs("https://$domain/robots.txt", script, BEARER_TIMEOUT_MS)
+				?: return@runCatchingCancellable null
+			JSONObject(JSONTokener(raw).nextValue() as? String ?: raw)
+				.optString("token")
+				.takeIf { it.isNotBlank() }
+		}.getOrNull()
+		bearerToken = found
+		bearerCheckedAt = System.currentTimeMillis()
+		return@withLock found
+	}
+
+	private suspend fun invalidateBearerToken() = bearerMutex.withLock {
+		bearerToken = null
+		bearerCheckedAt = System.currentTimeMillis()
 	}
 
 	private fun isBlockPage(body: String): Boolean =
@@ -363,7 +410,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			return@withLock current
 		}
 		val response = runCatchingCancellable {
-			directGet("https://$domain/api/visit-token".toHttpUrl(), null)
+			directGet("https://$domain/api/visit-token".toHttpUrl(), null, null)
 		}.getOrNull()
 		val token = response?.takeIf { it.optBoolean("status") }?.getStringOrNull("token")
 		if (token != null) {
@@ -380,13 +427,14 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		return@withLock visitToken
 	}
 
-	private fun createApiHeaders(token: String?): Headers = Headers.Builder()
+	private fun createApiHeaders(token: String?, bearer: String?): Headers = Headers.Builder()
 		.add("User-Agent", config[userAgentKey])
 		.add("Referer", "https://$domain/")
 		.add("Origin", "https://$domain")
 		.add("Accept", "application/json")
 		.add("X-Requested-With", "XMLHttpRequest")
 		.apply { token?.let { add("X-WM-Visit", it) } }
+		.apply { bearer?.let { add("Authorization", "Bearer $it") } }
 		.build()
 
 	private companion object {
@@ -400,6 +448,24 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		const val MIN_REQUEST_INTERVAL_MS = 600L
 		const val BROWSER_TIMEOUT_MS = 30_000L
 		const val BLOCK_COOLDOWN_MS = 2 * 60 * 1000L
+
+		const val BEARER_CACHE_MS = 10 * 60 * 1000L
+		const val BEARER_RECHECK_MS = 5 * 60 * 1000L
+		const val BEARER_TIMEOUT_MS = 10_000L
+
+		// Same storage key and layout the site's own app uses; "accsessToken" is the site's spelling.
+		const val BEARER_SCRIPT = """
+			(() => {
+				if (location.hostname !== %HOST%) return null;
+				let token = '';
+				try {
+					const raw = localStorage.getItem('global-app-storage');
+					const session = raw ? JSON.parse(raw).state.session : null;
+					token = (session && session.accsessToken) || '';
+				} catch (e) {}
+				return JSON.stringify({ token: token });
+			})()
+		"""
 
 		const val BLOCKED_MESSAGE =
 			"Diblokir Cloudflare (WAF) oleh westmanga. Tunggu beberapa menit, atau ganti jaringan/IP, lalu coba lagi."
@@ -419,6 +485,8 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 					request.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 					const token = %TOKEN%;
 					if (token) request.setRequestHeader('X-WM-Visit', token);
+					const bearer = %BEARER%;
+					if (bearer) request.setRequestHeader('Authorization', 'Bearer ' + bearer);
 					request.send();
 					result = { status: request.status, body: request.responseText };
 				} catch (e) {
