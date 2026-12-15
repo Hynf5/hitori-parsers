@@ -1,5 +1,6 @@
 package org.koitharu.kotatsu.parsers.site.mangareader.id
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
@@ -31,11 +32,21 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	private val visitTokenMutex = Mutex()
 	private var visitToken: String? = null
 	private var visitTokenExpiresAt = 0L
+	private var visitTokenUses = 0
+
+	// Spaces out every request to the API, whichever way it is sent. Bursts are what gets the IP blocked.
+	private val throttleMutex = Mutex()
+	private var lastRequestAt = 0L
+
+	// Set when Cloudflare answered with its "you have been blocked" page: nothing is sent until it passes,
+	// since every extra request while blocked only prolongs the block.
+	@Volatile
+	private var blockedUntil = 0L
 
 	override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
 		super.onCreateConfig(keys)
 		keys.add(userAgentKey)
-		// Every title needs a WebView to open, which a background check of a whole library shouldn't run
+		// A whole library checked in the background is exactly the kind of burst that gets blocked
 		keys.add(ConfigKey.DisableUpdateChecking(defaultValue = true))
 	}
 
@@ -104,7 +115,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			}
 		}.build()
 
-		val response = browserApiGet(url)
+		val response = apiGet(url)
 		val mangaArray = response.optJSONArray("data") ?: return emptyList()
 
 		return mangaArray.mapJSON { jo ->
@@ -137,7 +148,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		val slug = manga.url.removeSurrounding("/manga/", "/")
 		val url = "https://$domain/api/comic/$slug".toHttpUrl()
 
-		val response = browserApiGet(url)
+		val response = apiGet(url)
 		val data = response.getJSONObject("data")
 
 		val tags = buildSet {
@@ -210,7 +221,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		val slug = chapter.url.removeSurrounding("/", "/")
 		val url = "https://$domain/api/v/$slug".toHttpUrl()
 
-		val response = browserApiGet(url)
+		val response = apiGet(url)
 		val images = response.optJSONObject("data")?.getJSONArray("images")
 			?: response.getJSONArray("images")
 
@@ -232,8 +243,11 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	private suspend fun fetchGenres(): Set<MangaTag> = mutex.withLock {
 		genresCache?.let { return@withLock it }
 
-		val url = "https://$domain/api/contents/genres".toHttpUrl()
-		val response = apiGet(url)
+		// The filter list is optional: a failed request here must not take the whole list screen down with it,
+		// and a failure is not cached so the next open tries again.
+		val response = runCatchingCancellable {
+			apiGet("https://$domain/api/contents/genres".toHttpUrl())
+		}.getOrNull() ?: return@withLock emptySet()
 		val genresArray = response.optJSONArray("data") ?: return@withLock emptySet()
 
 		val genres = genresArray.mapJSONToSet { genreObj ->
@@ -249,17 +263,44 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	}
 
 	/**
-	 * Cloudflare blocks the content endpoints for anything but a browser, so these go through a WebView,
-	 * from a small page of the site to avoid loading the whole app and its ads for every request.
+	 * One entry point for every API call.
+	 *
+	 * 1. A plain request with the visit token. This is what the working Komikku source does, and it costs
+	 *    a fraction of a WebView load.
+	 * 2. A token answers a limited number of requests and then gets 429 until it expires, and a stale one
+	 *    gets 403. Either way a fresh token is fetched and the request goes out once more.
+	 * 3. Only if that is still 403 (Cloudflare turning the plain client away) is the request handed to a
+	 *    WebView, as a last resort.
 	 */
-	private suspend fun browserApiGet(url: HttpUrl): JSONObject = try {
-		fetchInBrowser(url, getVisitToken())
-	} catch (e: HttpStatusException) {
-		if (e.statusCode != 403 && e.statusCode != 404) throw e
-		fetchInBrowser(url, getVisitToken(forceRefresh = true))
+	private suspend fun apiGet(url: HttpUrl): JSONObject {
+		checkNotBlocked(url)
+		val token = getVisitToken()
+		try {
+			return directGet(url, token)
+		} catch (e: HttpStatusException) {
+			if (e.statusCode != 403 && e.statusCode != 429) throw e
+		}
+		val fresh = getVisitToken(stale = token)
+		try {
+			return directGet(url, fresh)
+		} catch (e: HttpStatusException) {
+			if (e.statusCode != 403) throw e
+		}
+		return browserGet(url, fresh)
 	}
 
-	private suspend fun fetchInBrowser(url: HttpUrl, token: String?): JSONObject {
+	private suspend fun directGet(url: HttpUrl, token: String?): JSONObject {
+		throttle()
+		return webClient.httpGet(url, createApiHeaders(token)).parseJson()
+	}
+
+	/**
+	 * Runs the request from a small page of the site (robots.txt) in a WebView, to avoid loading the whole
+	 * app and its ads.
+	 */
+	private suspend fun browserGet(url: HttpUrl, token: String?): JSONObject {
+		checkNotBlocked(url)
+		throttle()
 		val target = url.toString()
 		val script = BROWSER_FETCH_SCRIPT
 			.replace("%HOST%", JSONObject.quote(url.host))
@@ -270,34 +311,70 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 		// A string from a WebView arrives JSON-quoted
 		val result = JSONObject(JSONTokener(raw).nextValue() as? String ?: raw)
 		val status = result.getInt("status")
+		val body = result.optString("body")
 		if (status != 200) {
+			if (isBlockPage(body)) {
+				blockedUntil = System.currentTimeMillis() + BLOCK_COOLDOWN_MS
+				throw ParseException(BLOCKED_MESSAGE, target)
+			}
+			if (status == 0) throw ParseException("The WebView request failed: $body", target)
 			throw HttpStatusException("HTTP $status", status, target)
 		}
-		return JSONObject(result.getString("body"))
+		return try {
+			JSONObject(body)
+		} catch (e: org.json.JSONException) {
+			if (isBlockPage(body)) {
+				blockedUntil = System.currentTimeMillis() + BLOCK_COOLDOWN_MS
+				throw ParseException(BLOCKED_MESSAGE, target)
+			}
+			throw ParseException("The site did not return JSON", target, e)
+		}
 	}
 
-	private suspend fun apiGet(url: HttpUrl): JSONObject = try {
-		webClient.httpGet(url, createApiHeaders(getVisitToken())).parseJson()
-	} catch (e: HttpStatusException) {
-		if (e.statusCode != 403 && e.statusCode != 404) throw e
-		webClient.httpGet(url, createApiHeaders(getVisitToken(forceRefresh = true))).parseJson()
+	private fun isBlockPage(body: String): Boolean =
+		body.contains("you have been blocked", ignoreCase = true) ||
+			body.contains("Attention Required", ignoreCase = true)
+
+	private fun checkNotBlocked(url: HttpUrl) {
+		if (System.currentTimeMillis() < blockedUntil) {
+			throw ParseException(BLOCKED_MESSAGE, url.toString())
+		}
 	}
 
-	private suspend fun getVisitToken(forceRefresh: Boolean = false): String? = visitTokenMutex.withLock {
+	private suspend fun throttle() = throttleMutex.withLock {
+		val wait = lastRequestAt + MIN_REQUEST_INTERVAL_MS - System.currentTimeMillis()
+		if (wait > 0) delay(wait)
+		lastRequestAt = System.currentTimeMillis()
+	}
+
+	/**
+	 * [stale] is the token that was just rejected: it is never handed out again, even if it has not
+	 * expired yet. Every token handed out counts toward [VISIT_TOKEN_MAX_USES], so it is replaced before
+	 * the site starts answering 429.
+	 */
+	private suspend fun getVisitToken(stale: String? = null): String? = visitTokenMutex.withLock {
 		val now = System.currentTimeMillis()
-		if (!forceRefresh && visitToken != null && now < visitTokenExpiresAt - VISIT_TOKEN_MARGIN_MS) {
-			return@withLock visitToken
+		val current = visitToken
+		if (current != null && current != stale &&
+			now < visitTokenExpiresAt - VISIT_TOKEN_MARGIN_MS &&
+			visitTokenUses < VISIT_TOKEN_MAX_USES
+		) {
+			visitTokenUses++
+			return@withLock current
 		}
 		val response = runCatchingCancellable {
-			webClient.httpGet("https://$domain/api/visit-token".toHttpUrl(), createApiHeaders(null)).parseJson()
+			directGet("https://$domain/api/visit-token".toHttpUrl(), null)
 		}.getOrNull()
 		val token = response?.takeIf { it.optBoolean("status") }?.getStringOrNull("token")
 		if (token != null) {
 			visitToken = token
+			visitTokenUses = 1
 			visitTokenExpiresAt = response.optLong("expires_at").takeIf { it > 0L }?.times(1000L)
 				?: (now + VISIT_TOKEN_DEFAULT_TTL_MS)
-		} else if (forceRefresh) {
+		} else {
+			// Never keep handing out a token that was rejected or used up
 			visitToken = null
+			visitTokenUses = 0
 			visitTokenExpiresAt = 0L
 		}
 		return@withLock visitToken
@@ -306,7 +383,9 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	private fun createApiHeaders(token: String?): Headers = Headers.Builder()
 		.add("User-Agent", config[userAgentKey])
 		.add("Referer", "https://$domain/")
+		.add("Origin", "https://$domain")
 		.add("Accept", "application/json")
+		.add("X-Requested-With", "XMLHttpRequest")
 		.apply { token?.let { add("X-WM-Visit", it) } }
 		.build()
 
@@ -314,7 +393,16 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 
 		const val VISIT_TOKEN_MARGIN_MS = 5 * 60 * 1000L
 		const val VISIT_TOKEN_DEFAULT_TTL_MS = 60 * 60 * 1000L
+
+		// The site lets a token through for about 40 API requests, then answers 429 until it expires
+		const val VISIT_TOKEN_MAX_USES = 35
+
+		const val MIN_REQUEST_INTERVAL_MS = 600L
 		const val BROWSER_TIMEOUT_MS = 30_000L
+		const val BLOCK_COOLDOWN_MS = 2 * 60 * 1000L
+
+		const val BLOCKED_MESSAGE =
+			"Diblokir Cloudflare (WAF) oleh westmanga. Tunggu beberapa menit, atau ganti jaringan/IP, lalu coba lagi."
 
 		// Runs when the page has loaded, and repeatedly after that until it returns something. A synchronous
 		// request answers on that first run, where an asynchronous one would wait for the next round of polling.
@@ -328,6 +416,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 				try {
 					request.open('GET', %URL%, false);
 					request.setRequestHeader('Accept', 'application/json');
+					request.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 					const token = %TOKEN%;
 					if (token) request.setRequestHeader('X-WM-Visit', token);
 					request.send();
