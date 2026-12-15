@@ -10,6 +10,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.HttpStatusException
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
+import org.koitharu.kotatsu.parsers.MangaParserAuthProvider
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
@@ -21,7 +22,8 @@ import java.util.*
 
 @MangaSourceParser("WESTMANGA", "WestManga", "id")
 internal class WestmangaParser(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.WESTMANGA, pageSize = 20) {
+	PagedMangaParser(context, MangaParserSource.WESTMANGA, pageSize = 20),
+	MangaParserAuthProvider {
 
 	// The API moved from data.mantweh.online onto the site's own domain.
 	override val configKeyDomain = ConfigKey.Domain("v1.westmanga.my", "v1.westmanga.top")
@@ -37,6 +39,7 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	// The site's own login, read from the WebView's localStorage (log in once through the in-app browser)
 	private val bearerMutex = Mutex()
 	private var bearerToken: String? = null
+	private var bearerName: String? = null
 	private var bearerCheckedAt = 0L
 
 	// Spaces out every request to the API, whichever way it is sent. Bursts are what gets the IP blocked.
@@ -67,6 +70,18 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			isMultipleTagsSupported = true,
 			isSearchSupported = true,
 		)
+
+	// The login button in the source's settings opens this page in the in-app browser. The site keeps the
+	// session in localStorage, which is what isAuthorized() looks for when the user comes back.
+	override val authUrl: String
+		get() = "https://$domain/auth/login"
+
+	override suspend fun isAuthorized(): Boolean = getBearerToken(force = true) != null
+
+	override suspend fun getUsername(): String {
+		getBearerToken(force = true)
+		return bearerName ?: source.title
+	}
 
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
 		availableTags = fetchGenres(),
@@ -355,22 +370,21 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 	* A found token is reused for a while; when there is none, it is looked for again now and then,
 	* so logging in later takes effect without restarting the app.
 	*/
-	private suspend fun getBearerToken(): String? = bearerMutex.withLock {
+	private suspend fun getBearerToken(force: Boolean = false): String? = bearerMutex.withLock {
 		val now = System.currentTimeMillis()
 		val ttl = if (bearerToken != null) BEARER_CACHE_MS else BEARER_RECHECK_MS
-		if (bearerCheckedAt != 0L && now - bearerCheckedAt < ttl) return@withLock bearerToken
+		if (!force && bearerCheckedAt != 0L && now - bearerCheckedAt < ttl) return@withLock bearerToken
 		if (now < blockedUntil) return@withLock bearerToken
 		val found = runCatchingCancellable {
 			val script = BEARER_SCRIPT.replace("%HOST%", JSONObject.quote(domain))
 			val raw = context.evaluateJs("https://$domain/robots.txt", script, BEARER_TIMEOUT_MS)
 				?: return@runCatchingCancellable null
 			JSONObject(JSONTokener(raw).nextValue() as? String ?: raw)
-				.optString("token")
-				.takeIf { it.isNotBlank() }
 		}.getOrNull()
-		bearerToken = found
+		bearerToken = found?.optString("token")?.takeIf { it.isNotBlank() }
+		bearerName = found?.optString("name")?.takeIf { it.isNotBlank() }
 		bearerCheckedAt = System.currentTimeMillis()
-		return@withLock found
+		return@withLock bearerToken
 	}
 
 	private suspend fun invalidateBearerToken() = bearerMutex.withLock {
@@ -458,12 +472,15 @@ internal class WestmangaParser(context: MangaLoaderContext) :
 			(() => {
 				if (location.hostname !== %HOST%) return null;
 				let token = '';
+				let name = '';
 				try {
 					const raw = localStorage.getItem('global-app-storage');
 					const session = raw ? JSON.parse(raw).state.session : null;
 					token = (session && session.accsessToken) || '';
+					const user = session && (session.user || session.profile);
+					name = (user && (user.name || user.username || user.email)) || '';
 				} catch (e) {}
-				return JSON.stringify({ token: token });
+				return JSON.stringify({ token: token, name: name });
 			})()
 		"""
 
