@@ -30,6 +30,8 @@ import org.koitharu.kotatsu.parsers.util.parseSafe
 import org.koitharu.kotatsu.parsers.util.toTitleCase
 import java.text.SimpleDateFormat
 import java.util.EnumSet
+import java.util.Locale
+import java.util.TimeZone
 
 @MangaSourceParser("MAIDSCAN", "MaidScan", "pt")
 internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
@@ -38,9 +40,17 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 	pageSize = 24,
 	searchPageSize = 15,
 ) {
-	override val configKeyDomain = ConfigKey.Domain("empreguetes.xyz")
+	// empreguetes.xyz no longer completes a TLS handshake; the site is served
+	// from verdinha.wtf, which is also where the CDN moved to — both
+	// cdn.sussytoons.site and cdn.sussytoons.wtf now answer with a redirect to
+	// HTML instead of the image.
+	override val configKeyDomain = ConfigKey.Domain("verdinha.wtf", "empreguetes.xyz")
 	private val apiUrl = "https://api.verdinha.wtf"
-	private val cdnUrl = "https://cdn.sussytoons.site"
+	private val cdnUrl = "https://cdn.verdinha.wtf"
+
+	// Maid Scan's own scan id. The catalog it lists also carries works owned by
+	// Verdinha (`scan_id` 1), whose covers and pages live under that scan's
+	// folder on the CDN, so paths are built from each work's own `scan_id`.
 	private val scanId = 3
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
@@ -49,6 +59,9 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 		SortOrder.POPULARITY_TODAY,
 		SortOrder.POPULARITY_WEEK,
 		SortOrder.POPULARITY_MONTH,
+		SortOrder.RATING,
+		SortOrder.NEWEST,
+		SortOrder.ALPHABETICAL,
 	)
 
 	override val filterCapabilities: MangaListFilterCapabilities
@@ -82,10 +95,29 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			.add("scan-id", scanId.toString())
 			.build()
 
-	private val chapterDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", sourceLocale)
+	// `cap_criado_em` is ISO-8601 in UTC, e.g. "2026-07-19T19:57:52.501Z".
+	private val chapterDateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).apply {
+		timeZone = TimeZone.getTimeZone("UTC")
+	}
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-		val url = buildSearchUrl(page, filter, order)
+		// Views over a period only come from the ranking endpoint, which ignores
+		// the query and filters; with those set, fall back to all-time views.
+		val rankingType = when (order) {
+			SortOrder.POPULARITY_TODAY -> "visualizacoes_hoje"
+			SortOrder.POPULARITY_WEEK -> "visualizacoes_semana"
+			SortOrder.POPULARITY_MONTH -> "visualizacoes_mes"
+			else -> null
+		}
+		val url = if (rankingType != null && filter.isEmpty()) {
+			"$apiUrl/obras/ranking".toHttpUrl().newBuilder()
+				.addQueryParameter("tipo", rankingType)
+				.addQueryParameter("pagina", page.toString())
+				.addQueryParameter("limite", pageSize.toString())
+				.build()
+		} else {
+			buildSearchUrl(page, filter, order)
+		}
 
 		val response = webClient.httpGet(url, apiHeaders).parseJson()
 		val results = response.optJSONArray("obras") ?: return emptyList()
@@ -103,21 +135,18 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			builder.addQueryParameter("obr_nome", filter.query)
 		}
 
-		// Add sorting
-		when (order) {
-			SortOrder.UPDATED -> {
-				builder.addQueryParameter("orderBy", "ultima_atualizacao")
-				builder.addQueryParameter("orderDirection", "DESC")
-			}
-			SortOrder.POPULARITY -> {
-				builder.addQueryParameter("orderBy", "media_rating")
-				builder.addQueryParameter("orderDirection", "DESC")
-			}
-			else -> {
-				builder.addQueryParameter("orderBy", "ultima_atualizacao")
-				builder.addQueryParameter("orderDirection", "DESC")
-			}
+		// Add sorting. The API ignores unknown `orderBy` values (the old
+		// "media_rating" silently gave newest first) and then sorts by creation.
+		val (orderBy, direction) = when (order) {
+			SortOrder.POPULARITY, SortOrder.POPULARITY_TODAY,
+			SortOrder.POPULARITY_WEEK, SortOrder.POPULARITY_MONTH -> "visualizacoes_geral" to "DESC"
+			SortOrder.RATING -> "rating" to "DESC"
+			SortOrder.NEWEST -> "criacao" to "DESC"
+			SortOrder.ALPHABETICAL -> "nome" to "ASC"
+			else -> "ultima_atualizacao" to "DESC"
 		}
+		builder.addQueryParameter("orderBy", orderBy)
+		builder.addQueryParameter("orderDirection", direction)
 
 		// Add tags
 		filter.tags.forEach { tag ->
@@ -136,13 +165,14 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			type?.let { builder.addQueryParameter("formt_id", it) }
 		}
 
-		// Add status
+		// Add status: Maid Scan's own status ids, as listed by /obras/filtros
+		// (1-4 are Verdinha's and only match the works borrowed from it).
 		filter.states.firstOrNull()?.let { state ->
 			val statusId = when (state) {
-				MangaState.ONGOING -> "1"
-				MangaState.FINISHED -> "2"
-				MangaState.PAUSED -> "3"
-				MangaState.ABANDONED -> "4"
+				MangaState.ONGOING -> "10"
+				MangaState.FINISHED -> "12"
+				MangaState.PAUSED -> "11"
+				MangaState.ABANDONED -> "13"
 				else -> null
 			}
 			statusId?.let { builder.addQueryParameter("stt_id", it) }
@@ -158,12 +188,19 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
 		}
 		val coverPath = json.optString("obr_imagem", "").takeIf { it != "null" && it.isNotEmpty() } ?: ""
+		val workScanId = json.optInt("scan_id").takeIf { it > 0 } ?: scanId
 
-		val coverUrl = when {
+		val largeCoverUrl = when {
 			coverPath.isEmpty() -> null
 			coverPath.startsWith("http") -> coverPath
 			coverPath.startsWith("wp-content") -> "$cdnUrl/$coverPath"
-			else -> "$cdnUrl/scans/$scanId/obras/$id/$coverPath"
+			else -> "$cdnUrl/scans/$workScanId/obras/$id/$coverPath"
+		}
+		// The site's lists use the API's resized copy instead of the full-size file.
+		val coverUrl = if (largeCoverUrl != null && largeCoverUrl.startsWith("$cdnUrl/scans/")) {
+			"$apiUrl/cdn/scans/$workScanId/obras/$id/$coverPath?width=300"
+		} else {
+			largeCoverUrl
 		}
 
 		// Get genre information
@@ -188,7 +225,7 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			tags = emptySet(),
 			state = null,
 			authors = emptySet(),
-			largeCoverUrl = null,
+			largeCoverUrl = largeCoverUrl,
 			description = null,
 			chapters = null,
 		)
@@ -223,9 +260,13 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 			)
 		}?.toSet() ?: emptySet()
 
+		// Some works list a number twice (a re-upload, or an uncensored edition
+		// next to the censored one); keep the newest upload of each number.
 		val chapters = mangaJson.optJSONArray("capitulos")?.mapJSON { chapterJson ->
 			parseChapter(chapterJson, obraId)
-		} ?: emptyList()
+		}.orEmpty()
+			.groupBy { it.number }
+			.map { (_, sameNumber) -> sameNumber.maxBy { it.uploadDate } }
 
 		return manga.copy(
 			title = mangaJson.optString("obr_nome", manga.title),
@@ -240,13 +281,15 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 		val chapterId = json.getInt("cap_id")
 		val chapterName = json.getString("cap_nome")
 		val chapterNumber = json.optDouble("cap_numero").toFloat()
+		// Chapters that have not been unlocked yet still show up in the list.
+		val isLocked = !json.optBoolean("cap_liberado", true)
 
 		return MangaChapter(
 			id = generateUid(chapterId.toLong()),
-			title = chapterName,
+			title = if (isLocked) "🔒 $chapterName" else chapterName,
 			number = chapterNumber,
 			url = "/capitulo/$chapterId/$obraId",
-			uploadDate = 0, // No date field in this API response
+			uploadDate = chapterDateFormat.parseSafe(json.optString("cap_criado_em")),
 			source = source,
 			volume = 0,
 			scanlator = null,
@@ -265,12 +308,20 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val urlParts = chapter.url.substringAfter("/capitulo/").split("/")
 		val chapterId = urlParts[0]
-		val obraId = urlParts.getOrNull(1)?.toIntOrNull() ?: 0
 
 		// Fetch chapter data from API
 		val chapterData = webClient.httpGet("$apiUrl/capitulos/$chapterId", apiHeaders).parseJson()
 
-		val capNumero = chapterData.optInt("cap_numero")
+		// The work may belong to another scan (Verdinha's are under "scans/1"),
+		// so take its ids from the chapter rather than assuming Maid Scan's.
+		val obra = chapterData.optJSONObject("obra")
+		val obraId = obra?.optInt("obr_id")?.takeIf { it > 0 }
+			?: urlParts.getOrNull(1)?.toIntOrNull() ?: 0
+		val workScanId = obra?.optInt("scan_id")?.takeIf { it > 0 } ?: scanId
+		// The CDN folder is the chapter number as written: "58", "0.5".
+		val capNumero = chapterData.optDouble("cap_numero").takeUnless { it.isNaN() }?.let {
+			if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString()
+		}
 
 		// Parse pages from the response
 		val pagesArray = chapterData.optJSONArray("cap_paginas")
@@ -281,6 +332,8 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 
 			if (pageSrc.isEmpty()) return@mapJSONNotNull null
 
+			// The page's `path` is not used: on some works it is the full file path,
+			// on others only the folder, spelled "38_5" where the CDN has "38.5".
 			val imageUrl = when {
 				// Already a full URL
 				pageSrc.startsWith("http") -> pageSrc
@@ -288,9 +341,7 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 				pageSrc.startsWith("manga_") -> "$cdnUrl/wp-content/uploads/WP-manga/data/$pageSrc"
 				// WordPress legacy path: "wp-content/uploads/..."
 				pageSrc.startsWith("wp-content") -> "$cdnUrl/$pageSrc"
-				// MaidScan specific path: https://cdn.sussytoons.wtf/scans/3/obras/{obra_id}/capitulos/{cap_numero}/{src}
-				obraId > 0 && capNumero > 0 -> "https://cdn.sussytoons.wtf/scans/$scanId/obras/$obraId/capitulos/$capNumero/$pageSrc"
-				// Fallback to old CDN
+				obraId > 0 && capNumero != null -> "$cdnUrl/scans/$workScanId/obras/$obraId/capitulos/$capNumero/$pageSrc"
 				else -> "$cdnUrl/$pageSrc"
 			}
 
@@ -304,15 +355,19 @@ internal class MaidScan(context: MangaLoaderContext) : PagedMangaParser(
 	}
 
 	private suspend fun fetchAvailableTags(): Set<MangaTag> {
+		// The endpoint pages by 10 by default, which hid most of the tags.
 		val url = "$apiUrl/tags".toHttpUrl().newBuilder()
+			.addQueryParameter("limite", "200")
 			.build()
 
 		val response = webClient.httpGet(url, apiHeaders).parseJson()
-		val tagsArray = response.optJSONArray("resultados")
+		// The payload keys this list "tags"; "resultados" never existed and left
+		// the tag filter permanently empty.
+		val tagsArray = response.optJSONArray("tags") ?: return emptySet()
 
-		if (tagsArray == null) return emptySet()
-
-		return tagsArray.mapJSON { tagJson ->
+		return tagsArray.mapJSONNotNull { tagJson ->
+			// Several tags are defined but not used by any work yet.
+			if (tagJson.optInt("total_obras", 1) == 0) return@mapJSONNotNull null
 			val tagName = tagJson.optString("tag_nome").ifEmpty {
 				tagJson.optString("nome", "")
 			}

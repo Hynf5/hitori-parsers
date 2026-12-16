@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
+import org.koitharu.kotatsu.parsers.Broken
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -266,52 +267,59 @@ internal abstract class NineMangaParser(
         return 0L
     }
 
+    @Broken
     @MangaSourceParser("NINEMANGA_EN", "NineManga English", "en")
     class English(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_EN,
-        "www.ninemanga.com",
+        "www.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_ES", "NineManga Español", "es")
     class Spanish(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_ES,
-        "es.ninemanga.com",
+        "es.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_RU", "NineManga Русский", "ru")
     class Russian(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_RU,
-        "ru.ninemanga.com",
+        "ru.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_DE", "NineManga Deutsch", "de")
     class Deutsch(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_DE,
-        "de.ninemanga.com",
+        "de.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_BR", "NineManga Brasil", "pt")
     class Brazil(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_BR,
-        "br.ninemanga.com",
+        "br.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_IT", "NineManga Italiano", "it")
     class Italiano(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_IT,
-        "it.ninemanga.com",
+        "it.niadd.com",
     )
 
+    @Broken
     @MangaSourceParser("NINEMANGA_FR", "NineManga Français", "fr")
     class Francais(context: MangaLoaderContext) : NineMangaParser(
         context,
         MangaParserSource.NINEMANGA_FR,
-        "fr.ninemanga.com",
+        "fr.niadd.com",
     )
 }

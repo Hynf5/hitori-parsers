@@ -2,25 +2,25 @@ package org.koitharu.kotatsu.parsers.site.ar
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.jsoup.nodes.Document
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
+import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.util.*
-import org.koitharu.kotatsu.parsers.util.json.toJSONArrayOrNull
+import org.koitharu.kotatsu.parsers.util.json.*
 import java.text.SimpleDateFormat
 import java.util.*
 
-@MangaSourceParser("AZORAMOON", "Azoramoon", "ar")
+@MangaSourceParser("AZORAMOON", "Azorafly", "ar")
 internal class Azoramoon(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.AZORAMOON, 24) {
 
 	override val availableSortOrders: Set<SortOrder> =
 		EnumSet.of(SortOrder.UPDATED, SortOrder.POPULARITY, SortOrder.ALPHABETICAL)
 
-	override val configKeyDomain = ConfigKey.Domain("azoramoon.com")
+	override val configKeyDomain = ConfigKey.Domain("azorafly.com")
 
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
@@ -113,23 +113,20 @@ internal class Azoramoon(context: MangaLoaderContext) :
 			val coverUrl = obj.optString("featuredImage")
 
 			// Parse status
-			val seriesStatus = obj.optString("seriesStatus", "")
-			val state = when (seriesStatus.uppercase()) {
-				"ONGOING" -> MangaState.ONGOING
-				"COMPLETED" -> MangaState.FINISHED
-				"HIATUS" -> MangaState.PAUSED
-				else -> null
-			}
+			val state = parseState(obj.optString("seriesStatus", ""))
 
 			// Parse genres
 			val genresArray = obj.optJSONArray("genres")
+			var isNovel = false
 			val tags = if (genresArray != null) {
 				buildSet {
 					for (idx in 0 until genresArray.length()) {
 						val genre = genresArray.getJSONObject(idx)
+						val genreName = genre.getString("name")
+						if (genreName == "رواية") isNovel = true
 						add(MangaTag(
 							key = genre.getInt("id").toString(),
-							title = genre.getString("name"),
+							title = genreName,
 							source = source,
 						))
 					}
@@ -137,6 +134,14 @@ internal class Azoramoon(context: MangaLoaderContext) :
 			} else {
 				emptySet()
 			}
+
+			if (obj.optString("postType") == "رواية" || obj.optString("type") == "رواية") isNovel = true
+
+			if (obj.optString("seriesType").equals("NOVEL", ignoreCase = true)) isNovel = true
+
+			if (slug.contains("novel", ignoreCase = true)) isNovel = true
+
+			if (isNovel) continue
 
 			result.add(
 				Manga(
@@ -263,84 +268,62 @@ internal class Azoramoon(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
-		val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
-		val chapters = loadChapters(manga, doc)
+		val seriesSlug = manga.url.substringAfter("/series/").substringBefore('/')
+		val json = webClient.httpGet("https://api.$domain/api/post?postSlug=${seriesSlug.urlEncoded()}").parseJson()
+		val post = json.getJSONObject("post")
 
-		val coverUrl = doc.selectFirst("section img")?.src() ?: manga.coverUrl
+		val isNovel = post.getBooleanOrDefault("isNovel", false) ||
+			post.getStringOrNull("seriesType").equals("NOVEL", ignoreCase = true)
 
-		// Extract rating
-		val ratingText = doc.selectFirst("div:contains(التقييم) + div, span:contains(Rating)")?.text()
-		val rating = ratingText?.substringBefore("/")?.trim()?.toFloatOrNull()?.div(5f) ?: RATING_UNKNOWN
+		val tags = post.optJSONArray("genres")?.mapJSONNotNullToSet { genre ->
+			val name = genre.getStringOrNull("name") ?: return@mapJSONNotNullToSet null
+			MangaTag(
+				key = genre.getStringOrNull("id") ?: return@mapJSONNotNullToSet null,
+				title = name,
+				source = source,
+			)
+		}.orEmpty()
 
-		// Extract status
-		val statusText = doc.selectFirst("div:contains(الحالة) + div, span:contains(Status)")?.text()
-		val state = when {
-			statusText?.contains("مستمر", ignoreCase = true) == true ||
-			statusText?.contains("ongoing", ignoreCase = true) == true -> MangaState.ONGOING
-			statusText?.contains("مكتمل", ignoreCase = true) == true ||
-			statusText?.contains("completed", ignoreCase = true) == true -> MangaState.FINISHED
-			else -> null
-		}
-
-		// Extract description from meta tag
-		val description = doc.selectFirst("meta[name=description]")?.attr("content")
-
-		// Extract tags/genres
-		val tags = doc.select("a[href*='/series/?genres='], span.genre").mapNotNullToSet { element ->
-			val genreName = element.text().trim()
-			val genreId = element.attr("href").substringAfter("genres=").substringBefore("&")
-				.ifEmpty { genreName }
-
-			if (genreName.isNotEmpty()) {
-				MangaTag(
-					key = genreId,
-					title = genreName,
-					source = source,
-				)
-			} else {
-				null
-			}
-		}
+		val rating = post.getFloatOrDefault("averageRating", 0f)
+		val chapters = if (isNovel) emptyList() else loadChapters(seriesSlug, post, json.getIntOrDefault("totalChapterCount", 0))
 
 		return manga.copy(
-			coverUrl = coverUrl,
-			rating = rating,
-			state = state,
-			tags = tags,
-			description = description,
+			title = post.getStringOrNull("postTitle") ?: manga.title,
+			altTitles = setOfNotNull(post.getStringOrNull("alternativeTitles")),
+			coverUrl = post.getStringOrNull("featuredImage") ?: manga.coverUrl,
+			rating = if (rating > 0f) (rating / 10f).coerceAtMost(1f) else RATING_UNKNOWN,
+			state = parseState(post.getStringOrNull("seriesStatus")) ?: manga.state,
+			authors = setOfNotNull(post.getStringOrNull("author"), post.getStringOrNull("artist")),
+			tags = tags.ifEmpty { manga.tags },
+			description = post.getStringOrNull("postContent"),
 			chapters = chapters,
 		)
 	}
 
-	private fun loadChapters(manga: Manga, doc: Document): List<MangaChapter> {
-		val seriesSlug = manga.url.substringAfter("/series/", "").substringBefore('/')
-		if (seriesSlug.isEmpty()) return emptyList()
+	private suspend fun loadChapters(seriesSlug: String, post: JSONObject, totalCount: Int): List<MangaChapter> {
+		// The post endpoint may embed a partial (or empty) chapter list; the chapters endpoint returns all of them.
+		val embedded = post.optJSONArray("chapters")
+		val chaptersJson = if (embedded != null && embedded.length() > 0 && embedded.length() >= totalCount) {
+			embedded
+		} else {
+			webClient.httpGet("https://api.$domain/api/chapters?postId=${post.getLong("id")}")
+				.parseJson()
+				.getJSONObject("post")
+				.getJSONArray("chapters")
+		}
 
-		val payload = extractNextPushData(doc)
-		val chaptersIndex = payload.indexOf("\"chapters\":[")
-		if (chaptersIndex == -1) return emptyList()
-
-		val arrayStart = payload.indexOf('[', chaptersIndex)
-		if (arrayStart == -1) return emptyList()
-
-		val arrayEnd = findMatchingBracket(payload, arrayStart, '[', ']')
-		if (arrayEnd == -1) return emptyList()
-
-		val chaptersJson = payload.substring(arrayStart, arrayEnd + 1).toJSONArrayOrNull() ?: return emptyList()
-
-		val chapters = ArrayList<MangaChapter>(chaptersJson.length())
-		for (i in 0 until chaptersJson.length()) {
-			val chapter = chaptersJson.optJSONObject(i) ?: continue
-			val slug = chapter.optString("slug").takeUnless { it.isBlank() } ?: continue
+		// The API lists chapters newest first
+		return chaptersJson.mapChapters(reversed = true) { _, chapter ->
+			if (chapter.isLocked()) return@mapChapters null
+			val slug = chapter.getStringOrNull("slug") ?: return@mapChapters null
 			val url = "/series/$seriesSlug/$slug"
-			val number = chapter.optDouble("number").takeIf { it > 0.0 }?.toFloat() ?: 0f
-			val title = chapter.optString("title").takeUnless { it.isBlank() || it == "null" }
-
-			chapters += MangaChapter(
+			val number = chapter.getFloatOrDefault("number", 0f)
+			val title = chapter.getStringOrNull("title")
+			MangaChapter(
 				id = generateUid(url),
 				title = when {
-					!title.isNullOrBlank() && number > 0f -> "الفصل ${formatChapterNumber(number)} - $title"
-					!title.isNullOrBlank() -> title
+					title != null && number > 0f -> "الفصل ${formatChapterNumber(number)} - $title"
+					title != null -> title
 					number > 0f -> "الفصل ${formatChapterNumber(number)}"
 					else -> slug
 				},
@@ -348,47 +331,26 @@ internal class Azoramoon(context: MangaLoaderContext) :
 				volume = 0,
 				url = url,
 				scanlator = null,
-				uploadDate = parseChapterDate(chapter.optString("createdAt")),
+				uploadDate = parseChapterDate(chapter.getStringOrNull("createdAt")),
 				branch = null,
 				source = source,
 			)
-		}
-		return chapters.sortedBy { it.number }
+		}.sortedBy { it.number }
 	}
 
-	private fun extractNextPushData(doc: Document): String {
-		val sb = StringBuilder()
-		for (script in doc.select("script")) {
-			val raw = script.data().substringBetween("self.__next_f.push(", ")", "").trim()
-			if (raw.isEmpty()) continue
+	// Paid chapters, same rule as the site's Iken theme: they have no images until bought
+	private fun JSONObject.isLocked(): Boolean =
+		getBooleanOrDefault("isLocked", false) ||
+			getBooleanOrDefault("isTimeLocked", false) ||
+			(!getBooleanOrDefault("chapterPurchased", false) && getIntOrDefault("price", 0) != 0)
 
-			val payload = raw.toJSONArrayOrNull() ?: continue
-			for (i in 0 until payload.length()) {
-				(payload.opt(i) as? String)?.let(sb::append)
-			}
-		}
-		return sb.toString()
-	}
-
-	private fun findMatchingBracket(text: String, startIndex: Int, openChar: Char, closeChar: Char): Int {
-		var depth = 0
-		var inString = false
-		var escaped = false
-
-		for (i in startIndex until text.length) {
-			val char = text[i]
-			when {
-				escaped -> escaped = false
-				char == '\\' -> escaped = true
-				char == '"' -> inString = !inString
-				!inString && char == openChar -> depth++
-				!inString && char == closeChar -> {
-					depth--
-					if (depth == 0) return i
-				}
-			}
-		}
-		return -1
+	private fun parseState(status: String?): MangaState? = when (status?.uppercase()) {
+		"ONGOING", "MASS_RELEASED" -> MangaState.ONGOING
+		"COMPLETED" -> MangaState.FINISHED
+		"HIATUS" -> MangaState.PAUSED
+		"CANCELLED", "DROPPED" -> MangaState.ABANDONED
+		"COMING_SOON" -> MangaState.UPCOMING
+		else -> null
 	}
 
 	private fun formatChapterNumber(number: Float): String {
@@ -408,59 +370,30 @@ internal class Azoramoon(context: MangaLoaderContext) :
 		timeZone = TimeZone.getTimeZone("UTC")
 	}
 
-    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val fullUrl = chapter.url.toAbsoluteUrl(domain)
-        val doc = webClient.httpGet(fullUrl).parseHtml()
+	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
+		val seriesSlug = chapter.url.substringAfter("/series/").substringBefore('/')
+		val chapterSlug = chapter.url.substringAfterLast('/')
+		val url = "https://api.$domain/api/chapter?mangaslug=${seriesSlug.urlEncoded()}&chapterslug=${chapterSlug.urlEncoded()}"
+		val data = webClient.httpGet(url).parseJson().getJSONObject("chapter")
 
-        val scripts = doc.select("script:containsData(__next_f.push)")
+		if (data.getBooleanOrDefault("isPermanentlyLocked", false) ||
+			data.getBooleanOrDefault("isLockedByCoins", false) ||
+			data.getBooleanOrDefault("isShortLinkLocked", false)
+		) {
+			throw ParseException("Chapter is locked", chapter.url.toAbsoluteUrl(domain))
+		}
 
-        for (script in scripts) {
-            val scriptContent = script.data()
-
-            if (!scriptContent.contains("\\\"images\\\":")) {
-                continue
-            }
-
-            val imagesMatch = Regex("""\\\"images\\\":\[([\s\S]*?)\],\\\"""").find(scriptContent)
-
-            if (imagesMatch != null) {
-                val escapedImagesJson = "[${imagesMatch.groupValues[1]}]"
-
-                val imagesJson = escapedImagesJson
-                    .replace("\\\\", "\u0000")
-                    .replace("\\\"", "\"")
-                    .replace("\u0000", "\\")
-
-                try {
-                    val imagesArray = JSONArray(imagesJson)
-                    val pages = mutableListOf<MangaPage>()
-
-                    for (i in 0 until imagesArray.length()) {
-                        val imageObj = imagesArray.getJSONObject(i)
-                        val imageUrl = imageObj.optString("url")
-
-                        if (imageUrl.isNotBlank()) {
-                            pages.add(
-                                MangaPage(
-                                    id = generateUid(imageUrl),
-                                    url = imageUrl,
-                                    preview = null,
-                                    source = source,
-                                )
-                            )
-                        }
-                    }
-
-                    if (pages.isNotEmpty()) {
-                        return pages
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    continue
-                }
-            }
-        }
-
-        throw Exception("Failed to extract chapter images from page")
-    }
+		val images = data.optJSONArray("images") ?: return emptyList()
+		return images.asTypedList<JSONObject>()
+			.sortedBy { it.getIntOrDefault("order", Int.MAX_VALUE) }
+			.mapNotNull { image ->
+				val imageUrl = image.getStringOrNull("url")?.replace(" ", "%20") ?: return@mapNotNull null
+				MangaPage(
+					id = generateUid(imageUrl),
+					url = imageUrl,
+					preview = null,
+					source = source,
+				)
+			}
+	}
 }

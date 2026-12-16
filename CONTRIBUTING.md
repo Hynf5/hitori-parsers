@@ -35,11 +35,11 @@ If it does not contain any documentation about
 API, [explore network requests](https://firefox-source-docs.mozilla.org/devtools-user/):
 some websites use AJAX.
 
-- [Example](https://github.com/KotatsuApp/kotatsu-parsers/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/ru/DesuMeParser.kt)
+- [Example](https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/ru/DesuMeParser.kt)
   of Json API usage.
-- [Example](https://github.com/KotatsuApp/kotatsu-parsers/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/be/AnibelParser.kt)
+- [Example](https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/be/AnibelParser.kt)
   of GraphQL API usage
-- [Example](https://github.com/KotatsuApp/kotatsu-parsers/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/en/MangaTownParser.kt)
+- [Example](https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/blob/master/src/main/kotlin/org/koitharu/kotatsu/parsers/site/en/MangaTownParser.kt)
   of pure HTML parsing.
 
 If the website is based on some engine it is rationally to use a common base class for this one (for example, Madara
@@ -85,12 +85,22 @@ create a Pull Request.
 
 It is recommended that unit tests be run before submitting a PR.
 
-- Temporary modify the `MangaSources` annotation class: specify your parser(s) name(s) and change mode
-  to `EnumSource.Mode.INCLUDE`
+- Temporary put your parser(s) name(s) in `names`, in `MangaSources.kt`
 - Run the `MangaParserTest` (`gradlew :test --tests "org.koitharu.kotatsu.parsers.MangaParserTest"`)
 - Optionally, you can run the `generateTestsReport` gradle task to get a pretty readable html report from test results.
+
+### What a parser can use
+
+Parsers are also published on their own, for the apps already installed to take in without being updated: see
+[docs/BUNDLE.md](docs/BUNDLE.md). Two things follow for the code of a parser:
+
+- It runs on Android, which lacks parts of the JDK and has an older `org.json`. `gradlew checkParsersBundle` (needs the
+  Android SDK) fails on whatever a parser uses that is not there. It runs on every pull request.
+- What is under `src/contract` (the models, `MangaParser`, `MangaLoaderContext`, the exceptions) is inside the installed
+  apps and cannot be changed for them. A fix belongs in `src/main`. If it truly needs a change there, say so in the
+  pull request.
 
 ## Help
 
 If you need help or have some questions, ask a community in our [Telegram chat](https://t.me/kotatsuapp)
-or [Discord server](https://discord.gg/NNJ5RgVBC5).
+or [Discord server](https://discord.gg/sfPJSQNxfW).
