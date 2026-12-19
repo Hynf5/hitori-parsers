@@ -51,14 +51,19 @@ internal class Hatsu(context: MangaLoaderContext) :
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
 		availableTags = fetchGenres(),
 		availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED),
-		availableContentTypes = EnumSet.of(ContentType.MANGA, ContentType.MANHWA, ContentType.MANHUA),
+		availableContentTypes = EnumSet.of(
+			ContentType.MANGA,
+			ContentType.MANHWA,
+			ContentType.MANHUA,
+			ContentType.OTHER, // shown as "Other": opens the site's Project page
+		),
 	)
 
 	// ============================== List ==============================
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-		// "Project" is a separate endpoint that takes none of the other filters
-		if (filter.tags.any { it.key == PROJECT_KEY }) {
+		// Type "Other" = the site's Project page, a separate endpoint that takes none of the other filters
+		if (ContentType.OTHER in filter.types) {
 			val projectUrl = "https://$domain/api/public/manga/project".toHttpUrl().newBuilder()
 				.addQueryParameter("layout", "vertical")
 				.addQueryParameter("page", page.toString())
@@ -232,14 +237,9 @@ internal class Hatsu(context: MangaLoaderContext) :
 
 	private suspend fun fetchGenres(): Set<MangaTag> {
 		val data = webClient.httpGet("https://$domain/api/user/genres", apiHeaders).parseData()
-		val genres = data.getJSONArray("allGenres").mapJSON {
+		return data.getJSONArray("allGenres").mapJSON {
 			MangaTag(title = it.getString("name"), key = it.getString("id"), source = source)
-		}
-			// the site may already have a real genre called "Project"; hide it so only the pseudo-genre below is shown
-			.filterNot { it.title.equals("Project", ignoreCase = true) }
-		// pseudo-genre: switches the list to the site's Project page. Titled differently on purpose,
-		// the site also has a real genre called "Project" which only filters the normal library
-		return (listOf(MangaTag(title = "★ Halaman Project (abaikan filter lain)", key = PROJECT_KEY, source = source)) + genres).toSet()
+		}.toSet()
 	}
 
 	/** Failures come back as HTTP 200 with success = false */
@@ -260,7 +260,6 @@ internal class Hatsu(context: MangaLoaderContext) :
 	private companion object {
 
 		const val PAGE_SIZE = 24
-		const val PROJECT_KEY = "__project__"
 
 		val ADULT_GENRES = setOf("adult", "smut", "loli", "shotacon", "incest", "sexual violence")
 		val SUGGESTIVE_GENRES = setOf("ecchi", "mature")
