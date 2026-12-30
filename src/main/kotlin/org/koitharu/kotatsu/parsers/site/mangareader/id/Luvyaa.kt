@@ -120,24 +120,36 @@ internal class Luvyaar(context: MangaLoaderContext) :
 		val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).apply {
 			timeZone = TimeZone.getTimeZone("UTC")
 		}
-		val chapters = doc.select("#chapter-list-container a.chapter-row")
-			.asReversed()
-			.mapChapters { index, row ->
-				val href = row.attr("href")
-				val rawNumber = row.attr("data-chapter-num")
-				val prefix = if (row.isLocked()) "🔒 " else ""
-				MangaChapter(
-					id = generateUid(href),
-					title = "${prefix}Chapter $rawNumber",
-					number = rawNumber.toFloatOrNull() ?: (index + 1f),
-					volume = 0,
-					url = href,
-					scanlator = null,
-					uploadDate = dateFormat.parseSafe(row.selectFirst("time")?.attr("datetime")),
-					branch = null,
-					source = source,
+		// HTML cuma memuat 100 chapter terbaru, daftar lengkapnya diambil dari API
+		val rows = doc.select("#chapter-list-container a.chapter-row")
+		val lockedUrls = rows.filter { it.isLocked() }.mapTo(HashSet()) { it.attr("href") }
+		val comicId = doc.selectFirst("#chapter-explorer-section")?.attr("data-comic-public-id").orEmpty()
+		val chapters = if (comicId.isNotEmpty()) {
+			fetchChapters(comicId).mapChapters { index, item ->
+				val publicId = item.getString("publicId")
+				val href = "/baca/$publicId"
+				val number = item.optString("chapterNumber").toFloatOrNull()
+				newChapter(
+					href = href,
+					rawNumber = number?.toString()?.removeSuffix(".0") ?: item.optString("chapterNumber"),
+					number = number ?: (index + 1f),
+					locked = href in lockedUrls,
+					uploadDate = dateFormat.parseSafe(item.optString("createdAt")),
 				)
 			}
+		} else {
+			rows.asReversed().mapChapters { index, row ->
+				val href = row.attr("href")
+				val rawNumber = row.attr("data-chapter-num")
+				newChapter(
+					href = href,
+					rawNumber = rawNumber,
+					number = rawNumber.toFloatOrNull() ?: (index + 1f),
+					locked = href in lockedUrls,
+					uploadDate = dateFormat.parseSafe(row.selectFirst("time")?.attr("datetime")),
+				)
+			}
+		}
 		return manga.copy(
 			title = doc.selectFirst("h1")?.text() ?: manga.title,
 			altTitles = doc.selectFirst("h1 + p")?.text()
@@ -158,6 +170,40 @@ internal class Luvyaar(context: MangaLoaderContext) :
 			chapters = chapters,
 		)
 	}
+
+	private suspend fun fetchChapters(comicId: String): List<JSONObject> {
+		val result = ArrayList<JSONObject>()
+		var page = 1
+		do {
+			val url = "https://$domain/api/v1/comics/$comicId/chapters?page=$page&limit=100&order=asc"
+			val data = webClient.httpGet(url).parseJson().getJSONObject("data")
+			val items = data.getJSONArray("items")
+			for (i in 0 until items.length()) {
+				result.add(items.getJSONObject(i))
+			}
+			page++
+			// batas 100 halaman supaya tidak berputar terus kalau server salah kirim hasMore
+		} while (data.optBoolean("hasMore") && items.length() > 0 && page <= 100)
+		return result
+	}
+
+	private fun newChapter(
+		href: String,
+		rawNumber: String,
+		number: Float,
+		locked: Boolean,
+		uploadDate: Long,
+	) = MangaChapter(
+		id = generateUid(href),
+		title = "${if (locked) "🔒 " else ""}Chapter $rawNumber",
+		number = number,
+		volume = 0,
+		url = href,
+		scanlator = null,
+		uploadDate = uploadDate,
+		branch = null,
+		source = source,
+	)
 
 	// Chapter terkunci tetap ditampilkan, hanya diberi gembok
 	private fun Element.isLocked(): Boolean =
