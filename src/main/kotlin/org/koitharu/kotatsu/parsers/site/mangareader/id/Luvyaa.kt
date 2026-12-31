@@ -73,8 +73,13 @@ internal class Luvyaar(context: MangaLoaderContext) :
 					else -> "latest"
 				},
 			)
-			filter.tags.forEach { url.addQueryParameter("genres", it.key) }
-			if (filter.tags.size > 1) url.addQueryParameter("genreMode", "and")
+			// satu genre pakai "genre" seperti link di situs, lebih dari satu pakai "genres"
+			if (filter.tags.size == 1) {
+				url.addQueryParameter("genre", filter.tags.first().key)
+			} else if (filter.tags.size > 1) {
+				filter.tags.forEach { url.addQueryParameter("genres", it.key) }
+				url.addQueryParameter("genreMode", "and")
+			}
 			filter.states.firstOrNull()?.let {
 				val status = when (it) {
 					MangaState.ONGOING -> "ongoing"
