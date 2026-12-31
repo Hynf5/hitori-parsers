@@ -121,19 +121,20 @@ internal class Luvyaar(context: MangaLoaderContext) :
 			timeZone = TimeZone.getTimeZone("UTC")
 		}
 		// HTML cuma memuat 100 chapter terbaru, daftar lengkapnya diambil dari API
-		val rows = doc.select("#chapter-list-container a.chapter-row")
+		val rows = doc.select("#chapter-list-container a.chapter-row").toList()
 		val lockedUrls = rows.filter { it.isLocked() }.mapTo(HashSet()) { it.attr("href") }
 		val comicId = doc.selectFirst("#chapter-explorer-section")?.attr("data-comic-public-id").orEmpty()
 		val chapters = if (comicId.isNotEmpty()) {
 			fetchChapters(comicId).mapChapters { index, item ->
-				val publicId = item.getString("publicId")
-				val href = "/baca/$publicId"
+				val href = "/baca/${item.getString("publicId")}"
 				val number = item.optString("chapterNumber").toFloatOrNull()
+				val freeAt = if (item.isNull("freeAt")) 0L else dateFormat.parseSafe(item.optString("freeAt"))
+				val premium = item.optBoolean("isPremium") && (freeAt == 0L || freeAt > System.currentTimeMillis())
 				newChapter(
 					href = href,
 					rawNumber = number?.toString()?.removeSuffix(".0") ?: item.optString("chapterNumber"),
 					number = number ?: (index + 1f),
-					locked = href in lockedUrls,
+					locked = premium || href in lockedUrls,
 					uploadDate = dateFormat.parseSafe(item.optString("createdAt")),
 				)
 			}
