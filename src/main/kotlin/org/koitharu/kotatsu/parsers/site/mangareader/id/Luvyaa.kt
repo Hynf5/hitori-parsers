@@ -75,9 +75,9 @@ internal class Luvyaar(context: MangaLoaderContext) :
 			)
 			// satu genre pakai "genre" seperti link di situs, lebih dari satu pakai "genres"
 			if (filter.tags.size == 1) {
-				url.addQueryParameter("genre", filter.tags.first().key)
+				url.addQueryParameter("genre", filter.tags.first().slug())
 			} else if (filter.tags.size > 1) {
-				filter.tags.forEach { url.addQueryParameter("genres", it.key) }
+				filter.tags.forEach { url.addQueryParameter("genres", it.slug()) }
 				url.addQueryParameter("genreMode", "and")
 			}
 			filter.states.firstOrNull()?.let {
@@ -115,6 +115,13 @@ internal class Luvyaar(context: MangaLoaderContext) :
 				source = source,
 			)
 		}
+	}
+
+	// Genre simpanan dari parser lama berupa angka, sedangkan web baru memakai nama (slug)
+	private fun MangaTag.slug(): String = if (key.all { it.isDigit() }) {
+		title.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-')
+	} else {
+		key
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
