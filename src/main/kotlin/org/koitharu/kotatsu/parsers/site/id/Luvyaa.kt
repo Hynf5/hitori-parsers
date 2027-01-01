@@ -1,18 +1,22 @@
-package org.koitharu.kotatsu.parsers.site.mangareader.id
+package org.koitharu.kotatsu.parsers.site.id
 
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import org.jsoup.nodes.Element
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
+import org.koitharu.kotatsu.parsers.MangaParserAuthProvider
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.bitmap.Bitmap
 import org.koitharu.kotatsu.parsers.bitmap.Rect
 import org.koitharu.kotatsu.parsers.config.ConfigKey
 import org.koitharu.kotatsu.parsers.core.PagedMangaParser
+import org.koitharu.kotatsu.parsers.exception.AuthRequiredException
 import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.*
 import org.koitharu.kotatsu.parsers.util.*
@@ -21,7 +25,7 @@ import java.util.*
 
 @MangaSourceParser("LUVYAA", "Luvyaa", "id", ContentType.HENTAI)
 internal class Luvyaar(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.LUVYAA, pageSize = 24) {
+	PagedMangaParser(context, MangaParserSource.LUVYAA, pageSize = 24), MangaParserAuthProvider {
 
 	override val configKeyDomain = ConfigKey.Domain("v7.luvyaa.co")
 
@@ -33,6 +37,53 @@ internal class Luvyaar(context: MangaLoaderContext) :
 	override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
 		.set("Referer", "https://$domain/")
 		.build()
+
+	override val authUrl: String
+		get() = "https://$domain/login"
+
+	// Tombol "Masuk" di header hilang kalau sudah login
+	override suspend fun isAuthorized(): Boolean {
+		if (context.cookieJar.getCookies(domain).isEmpty()) return false
+		val doc = webClient.httpGet("https://$domain/komik").parseHtml()
+		return doc.selectFirst("#site-header") != null && doc.selectFirst("#site-header a[href=/login]") == null
+	}
+
+	override suspend fun getUsername(): String {
+		if (!isAuthorized()) throw AuthRequiredException(source)
+		// Nama akun belum diambil, cukup penanda sudah login
+		return "Akun Luvyaa"
+	}
+
+	// Catat ke riwayat baca di web, sama seperti halaman baca di situsnya
+	private suspend fun syncHistory(chapterUrl: String, chapterId: String) {
+		if (context.cookieJar.getCookies(domain).isEmpty()) return
+		val config = webClient.httpGet(chapterUrl).parseHtml().selectFirst("#reader-telemetry-config") ?: return
+		if (config.attr("data-has-session") != "true") return
+		val comicId = config.attr("data-comic-public-id").nullIfEmpty() ?: return
+		val token = csrfToken() ?: webClient.httpGet("https://$domain/api/v1/auth/csrf")
+			.parseJson().optJSONObject("data")?.optString("csrfToken")?.nullIfEmpty()
+			?: csrfToken()
+		val body = JSONObject()
+			.put("comicPublicId", comicId)
+			.put("chapterPublicId", chapterId)
+			.toString()
+			.toRequestBody("application/json".toMediaType())
+		val request = Request.Builder()
+			.url("https://$domain/api/v1/history")
+			.headers(getRequestHeaders())
+			.header("Origin", "https://$domain")
+			.header("Referer", chapterUrl)
+			.apply { if (token != null) header("x-csrf-token", token) }
+			.post(body)
+			.tag(MangaSource::class.java, source)
+			.build()
+		context.httpClient.newCall(request).await().close()
+	}
+
+	private fun csrfToken(): String? = context.cookieJar.getCookies(domain)
+		.firstOrNull { it.name == "csrf_token" || it.name == "__Host-csrf" }
+		?.value
+		?.urlDecode()
 
 	override val availableSortOrders: Set<SortOrder> =
 		EnumSet.of(SortOrder.UPDATED, SortOrder.POPULARITY, SortOrder.RATING, SortOrder.ALPHABETICAL)
@@ -248,6 +299,8 @@ internal class Luvyaar(context: MangaLoaderContext) :
 				chapterUrl,
 			)
 		}
+		// gagal mencatat riwayat tidak boleh mengganggu baca
+		runCatchingCancellable { syncHistory(chapterUrl, chapterId) }
 		val images = json.getJSONObject("data").getJSONArray("images")
 		return (0 until images.length())
 			.map { images.getJSONObject(it) }
